@@ -227,8 +227,8 @@ def show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_p
         future=p.iloc[:0]
     daily_all,weekly_all=event_candle_frames(p,event,daily,weekly,mode,scope.startswith('Full'),future,next_days,next_weeks)
     for name,frame,count,before,after,label in [
-        ('Daily',daily_all,days,len(daily),next_days,'Selected day'),
-        ('Weekly',weekly_all,weeks,len(weekly),next_weeks,'Selected week / block')]:
+        ('Weekly',weekly_all,weeks,len(weekly),next_weeks,'Selected week / block'),
+        ('Daily',daily_all,days,len(daily),next_days,'Selected day')]:
         actual_after=len(frame)-before-1
         next_label=f' + next {actual_after}' if actual_after else ''
         st.subheader(f'{name} candles — previous {before} + {label.lower()}{next_label}')
@@ -469,10 +469,10 @@ def show_selected_candles(symbol,event,adjusted,key_prefix='scan',show_move=True
     st.divider()
     st.header(f'{symbol} — Candle analysis for {event}')
     c1,c2=st.columns(2)
-    days=c1.number_input('Previous daily candles',1,60,3,key=key_prefix+'_daily_count')
-    weeks=c2.number_input('Previous weekly candles',1,52,3,key=key_prefix+'_weekly_count')
-    next_days=int(c1.number_input('Next daily candles',0,60,1,key=key_prefix+'_next_days'))
-    next_weeks=int(c2.number_input('Next weekly candles',0,52,1,key=key_prefix+'_next_weeks'))
+    weeks=c1.number_input('Previous weekly candles',1,52,3,key=key_prefix+'_weekly_count')
+    days=c2.number_input('Previous daily candles',1,60,3,key=key_prefix+'_daily_count')
+    next_weeks=int(c1.number_input('Next weekly candles',0,52,1,key=key_prefix+'_next_weeks'))
+    next_days=int(c2.number_input('Next daily candles',0,60,1,key=key_prefix+'_next_days'))
     next_4h=int(st.number_input('4-hour chart: number of next trading days',0,30,1,key=key_prefix+'_next_4h'))
     st.caption('Set next candles to 0 to hide following periods. Following candles are historical outcomes, not predictions.')
     mode=st.radio('Weekly candle definition',
