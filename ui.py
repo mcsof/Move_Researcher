@@ -23,6 +23,32 @@ def get_prices(symbol,start,end,adjusted):
     return p
 
 
+def add_calendar_labels(frame,date_col):
+    """Add exchange-local weekday name and ISO calendar week to an export."""
+    out=frame.copy()
+    dates=pd.to_datetime(out[date_col])
+    iso=dates.dt.isocalendar()
+    loc=out.columns.get_loc(date_col)+1
+    out.insert(loc,'Weekday',dates.dt.day_name())
+    out.insert(loc+1,'Calendar week',iso.year.astype('string')+'-W'+iso.week.astype('string').str.zfill(2))
+    return out
+
+
+def add_weekly_labels(frame):
+    """Keep actual start/end dates and identify both weeks for rolling blocks."""
+    out=frame.copy()
+    start=pd.to_datetime(out['Start'])
+    end=pd.to_datetime(out['End'])
+    start_iso=start.dt.isocalendar()
+    end_iso=end.dt.isocalendar()
+    start_week=start_iso.year.astype('string')+'-W'+start_iso.week.astype('string').str.zfill(2)
+    end_week=end_iso.year.astype('string')+'-W'+end_iso.week.astype('string').str.zfill(2)
+    out.insert(out.columns.get_loc('End')+1,'Start weekday',start.dt.day_name())
+    out.insert(out.columns.get_loc('Start weekday')+1,'End weekday',end.dt.day_name())
+    out.insert(out.columns.get_loc('End weekday')+1,'Calendar week',start_week.where(start_week==end_week,start_week+' / '+end_week))
+    return out
+
+
 def display_table(frame):
     st.dataframe(frame,hide_index=True,use_container_width=True,column_config={
         'Date':st.column_config.DateColumn(format='YYYY-MM-DD'),
@@ -71,8 +97,9 @@ def scan_page(combined=False):
     order=st.selectbox('Sort results',['Newest first','Oldest first','Largest absolute move'])
     if order=='Largest absolute move': result=result.sort_values('Change (%)',key=lambda x:x.abs(),ascending=False)
     else: result=result.sort_values('Date',ascending=order=='Oldest first')
-    display_table(result)
-    st.download_button('Download movement dates (CSV)',result.to_csv(index=False,date_format='%Y-%m-%d'),file_name=f'{symbol}_movement_dates.csv',mime='text/csv')
+    labeled_result=add_calendar_labels(result,'Date')
+    display_table(labeled_result)
+    st.download_button('Download movement dates (CSV)',labeled_result.to_csv(index=False,date_format='%Y-%m-%d'),file_name=f'{symbol}_movement_dates.csv',mime='text/csv')
     if not result.empty and combined:
         choice=st.selectbox('Choose a matching date to investigate',result.Date.tolist(),format_func=lambda d:f'{d:%Y-%m-%d}  |  {result.loc[result.Date==d,"Change (%)"].iloc[0]:+.2f}%')
         selected=(symbol,choice.date(),adjusted)
@@ -153,6 +180,7 @@ def show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_p
         if not show_move:
             table=table.drop(columns=['Body change (%)'],errors='ignore')
         table.insert(0,'Period',['Previous']*(len(table)-1)+[label])
+        table=add_calendar_labels(table,'End') if name=='Daily' else add_weekly_labels(table)
         st.write('Candle sequence: '+' → '.join(table.Shape))
         display_table(table)
         st.download_button(f'Download {name.lower()} candles (CSV)',
@@ -250,7 +278,7 @@ def intraday_chart(frame,title,key):
     st.plotly_chart(fig,use_container_width=True,key=key)
     st.caption(f'{len(frame):,} candles. Times shown in {tz}.')
     st.download_button('Download '+title.split(' · ')[-1]+' (CSV)',
-        frame.rename_axis('Candle start').to_csv(),
+        add_calendar_labels(frame.rename_axis('Candle start').reset_index(),'Candle start').to_csv(index=False),
         file_name=key+'.csv',mime='text/csv',key=key+'_csv')
 
 def select_sessions(frame,sessions):
