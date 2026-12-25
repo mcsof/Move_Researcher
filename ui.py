@@ -75,10 +75,15 @@ def scan_page(combined=False):
     st.download_button('Download movement dates (CSV)',result.to_csv(index=False,date_format='%Y-%m-%d'),file_name=f'{symbol}_movement_dates.csv',mime='text/csv')
     if not result.empty and combined:
         choice=st.selectbox('Choose a matching date to investigate',result.Date.tolist(),format_func=lambda d:f'{d:%Y-%m-%d}  |  {result.loc[result.Date==d,"Change (%)"].iloc[0]:+.2f}%')
-        if st.button('Use this date in the candle viewer'):
+        selected=(symbol,choice.date(),adjusted)
+        if st.button('Show candles below',type='primary',key='scan_show_candles'):
+            st.session_state['scan_candle_selection']=selected
             st.session_state['viewer_symbol']=symbol; st.session_state['viewer_date']=choice.date(); st.session_state['viewer_adjusted']=adjusted
             st.session_state.pop('viewer_result',None)
-            st.success(f'{symbol} — {choice.date()} selected. Open App 2 from the navigation menu and click Show candles.')
+        if st.session_state.get('scan_candle_selection')==selected:
+            show_selected_candles(symbol,choice.date(),adjusted)
+        elif 'scan_candle_selection' in st.session_state:
+            st.caption('Click Show candles below to investigate the new date.')
     elif result.empty: st.info('No dates matched your filters. Try a wider percentage range or longer history.')
 
 
@@ -135,3 +140,149 @@ def viewer_page():
             display_table(table)
             st.download_button(f'Download {name.lower()} candles (CSV)',table.to_csv(index=False,date_format='%Y-%m-%d'),file_name=f'{symbol}_{event}_{name.lower()}_candles.csv',mime='text/csv',key=f'{name}_csv')
     st.caption('Candle shape labels are simple OHLC geometry rules; a hammer-like or shooting-star-like shape does not establish a reversal pattern without trend context.')
+    intraday_section(symbol,event,adjusted,prev.index[-1].date() if len(prev) else None,key_prefix='viewer')
+
+
+# Intraday timestamps must never pass through clean_prices(), which normalizes
+# dates and would discard all but one candle per trading session.
+_INTRADAY_OHLC=['Open','High','Low','Close']
+
+@st.cache_data(ttl=1800,show_spinner=False)
+def download_intraday(symbol,session,interval,adjusted):
+    raw=yf.Ticker(symbol).history(
+        start=str(session),end=str(session+timedelta(days=1)),
+        interval=interval,auto_adjust=adjusted,prepost=False,
+        actions=False,raise_errors=True,timeout=20)
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=_INTRADAY_OHLC)
+    data=raw[_INTRADAY_OHLC].apply(pd.to_numeric,errors='coerce').dropna()
+    data.index=pd.DatetimeIndex(data.index)
+    data=data.loc[data.index.date==session]
+    data=data.loc[~data.index.duplicated(keep='last')].sort_index()
+    return data.loc[(data>0).all(axis=1)&
+                    (data.High>=data[['Open','Close','Low']].max(axis=1))&
+                    (data.Low<=data[['Open','Close','High']].min(axis=1))]
+
+def four_hour_candles(hourly):
+    if hourly.empty:
+        return hourly.copy()
+    blocks=[]
+    for _,day in hourly.groupby(hourly.index.date):
+        # Anchor to the first returned regular-session hourly bar, not midnight.
+        # Never combine bars across different trading dates.
+        bars=day.resample('4h',origin=day.index[0],label='left',closed='left').agg(
+            {'Open':'first','High':'max','Low':'min','Close':'last'}).dropna()
+        blocks.append(bars)
+    return pd.concat(blocks).sort_index()
+
+def fetch_intraday_sessions(symbol,sessions,interval,adjusted):
+    pieces=[]; missing=[]
+    for session in sessions:
+        try:
+            data=download_intraday(symbol,session,interval,adjusted)
+            if data.empty:
+                missing.append(f'{session}: no data returned')
+            else:
+                pieces.append(data)
+        except Exception as exc:
+            missing.append(f'{session}: {str(exc)[:300]}')
+    if not pieces:
+        return pd.DataFrame(columns=_INTRADAY_OHLC),missing
+    result=pd.concat(pieces).sort_index()
+    return result.loc[~result.index.duplicated(keep='last')],missing
+
+def intraday_chart(frame,title,key):
+    if frame.empty:
+        st.info('No historical candles available for this timeframe.')
+        return
+    tz=str(frame.index.tz) if frame.index.tz is not None else 'source time zone (unspecified)'
+    labels=frame.index.strftime('%Y-%m-%d %H:%M').tolist()
+    fig=go.Figure(go.Candlestick(
+        x=labels,open=frame.Open,high=frame.High,low=frame.Low,close=frame.Close,
+        increasing_line_color='#169b62',decreasing_line_color='#dc4545',
+        name='OHLC'))
+    fig.update_layout(title=title,height=450,
+        margin=dict(l=12,r=12,t=52,b=12),
+        xaxis=dict(type='category',rangeslider_visible=False,nticks=9,
+                   title=f'Candle start ({tz}); non-trading gaps omitted'),
+        yaxis_title='Price (quote currency)',showlegend=False)
+    st.plotly_chart(fig,use_container_width=True,key=key)
+    st.caption(f'{len(frame):,} candles. Times shown in {tz}.')
+    st.download_button('Download '+title.split(' · ')[-1]+' (CSV)',
+        frame.rename_axis('Candle start').to_csv(),
+        file_name=key+'.csv',mime='text/csv',key=key+'_csv')
+
+def intraday_section(symbol,event,adjusted,prior,key_prefix):
+    st.subheader('Intraday candles')
+    scope=st.radio('Trading sessions to display',
+        ['Previous trading day + selected day','Previous trading day only','Selected day only'],
+        horizontal=True,key=key_prefix+'_intraday_scope')
+    sessions=[]
+    if scope!='Selected day only' and prior is not None:
+        sessions.append(prior)
+    if scope!='Previous trading day only':
+        sessions.append(event)
+    if not sessions:
+        st.warning('No previous trading session was found.')
+        return
+    st.caption(f'Sessions: {", ".join(str(x) for x in sessions)}. Regular trading hours only. '
+               'Selected-day candles show what happened during the move, not information available before it.')
+    with st.spinner('Downloading hourly historical candles…'):
+        hourly,hour_errors=fetch_intraday_sessions(symbol,sessions,'60m',adjusted)
+    st.markdown('#### 4-hour candles')
+    st.caption('Aggregated from 1-hour data, starting with the first returned hourly candle of each session. '
+               'The last block may be shorter than four hours; missing hourly data may affect the aggregation.')
+    intraday_chart(four_hour_candles(hourly),f'{symbol} · 4-hour candles',key_prefix+'_4h')
+    st.markdown('#### 1-hour candles')
+    intraday_chart(hourly,f'{symbol} · 1-hour candles',key_prefix+'_1h')
+    if hour_errors:
+        st.warning('Hourly data missing for one or more sessions. Yahoo Finance limits historical intraday coverage.')
+        with st.expander('Hourly data details'):
+            for msg in hour_errors: st.write(msg)
+    st.markdown('#### 1-minute candles')
+    if st.checkbox('Load 1-minute candles',value=True,key=key_prefix+'_load_1m'):
+        with st.spinner('Downloading 1-minute historical candles…'):
+            minute,minute_errors=fetch_intraday_sessions(symbol,sessions,'1m',adjusted)
+        intraday_chart(minute,f'{symbol} · 1-minute candles',key_prefix+'_1m')
+        if minute_errors:
+            st.warning('1-minute candles are unavailable for one or more requested sessions. '
+                       'Yahoo Finance only retains a limited recent minute-level history.')
+            with st.expander('Minute data details'):
+                for msg in minute_errors: st.write(msg)
+    st.caption('Historical intraday availability depends on Yahoo Finance. No candles are fabricated or substituted. '
+               'An ongoing session may have incomplete candles.')
+
+def show_selected_candles(symbol,event,adjusted):
+    st.divider()
+    st.header(f'{symbol} — Candle analysis for {event}')
+    c1,c2=st.columns(2)
+    days=c1.number_input('Previous daily candles',1,60,3,key='scan_daily_count')
+    weeks=c2.number_input('Previous weekly candles',1,52,3,key='scan_weekly_count')
+    mode=st.radio('Weekly candle definition',
+        ['Completed calendar weeks','Rolling 5-session blocks'],key='scan_week_mode')
+    p=get_prices(symbol,event-timedelta(days=max(100,int(weeks)*9+40,int(days)*3+40)),event,adjusted)
+    if p is None: return
+    if pd.Timestamp(event) not in p.index:
+        st.warning('No daily candle for this date.')
+        return
+    daily,weekly=previous(p,event,int(days),int(weeks),mode)
+    prior=p.loc[p.index<pd.Timestamp(event)]
+    row=p.loc[pd.Timestamp(event)]
+    c1,c2=st.columns(2)
+    if len(prior):
+        c1.metric('Selected day: close-to-close',f'{100*(row.Close/prior.Close.iloc[-1]-1):+.2f}%')
+    c2.metric('Selected day: open-to-close',f'{100*(row.Close/row.Open-1):+.2f}%')
+    st.subheader('Daily candles')
+    chart(daily,f'{symbol} — {days} daily candles before {event}')
+    if not daily.empty:
+        display_table(describe(daily))
+    st.subheader('Weekly candles')
+    chart(weekly,f'{symbol} — {weeks} weekly candles before {event}')
+    if not weekly.empty:
+        display_table(describe(weekly))
+    st.subheader('Selected day — daily candle')
+    event_frame=p.loc[[pd.Timestamp(event)]].copy()
+    event_frame['Start']=event_frame.index
+    event_frame['End']=event_frame.index
+    chart(event_frame,f'{symbol} — event day {event}')
+    intraday_section(symbol,event,adjusted,prior.index[-1].date() if len(prior) else None,key_prefix='scan')
