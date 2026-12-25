@@ -302,14 +302,18 @@ def intraday_section(symbol,event,adjusted,prior_dates,key_prefix):
     four_sessions=(prior_dates[-n:] if n else [])+[event]
     if len(four_sessions)<n+1:
         st.warning(f'Only {len(four_sessions)-1} of {n} previous trading days are available.')
-    scope=st.radio('1-hour chart: trading sessions to display',
-        ['Previous trading day + selected day','Previous trading day only','Selected day only'],
-        horizontal=True,key=key_prefix+'_intraday_scope')
-    hour_sessions=[]
-    if scope!='Selected day only' and prior is not None:
-        hour_sessions.append(prior)
-    if scope!='Previous trading day only':
-        hour_sessions.append(event)
+    st.markdown('**1-hour chart settings**')
+    c1,c2=st.columns(2)
+    prev_hours=int(c1.number_input('Number of previous hourly candles',
+        min_value=0,max_value=60,value=7,step=1,key=key_prefix+'_1h_previous',
+        help='Count trading-session candles immediately before the selected day, not elapsed clock hours.'))
+    all_current=c2.checkbox('Show all selected-day hourly candles',value=True,key=key_prefix+'_1h_all_current')
+    current_hours=None
+    if not all_current:
+        current_hours=int(c2.number_input('Selected day: first N hourly candles',
+            min_value=0,max_value=24,value=3,step=1,key=key_prefix+'_1h_current'))
+    # Request enough prior sessions even for symbols with short sessions.
+    hour_sessions=(prior_dates[-prev_hours:] if prev_hours else [])+[event]
     st.caption('Regular trading hours only. Selected-day candles show what happened during the move, '
                'not information available before it.')
     with st.spinner('Downloading hourly historical candles…'):
@@ -321,9 +325,26 @@ def intraday_section(symbol,event,adjusted,prior_dates,key_prefix):
     intraday_chart(four_hour_candles(select_sessions(hourly,four_sessions)),
                    f'{symbol} · 4-hour candles',key_prefix+'_4h')
     st.markdown('#### 1-hour candles')
-    if not hour_sessions:
-        st.info('No previous trading session was found.')
-    intraday_chart(select_sessions(hourly,hour_sessions),f'{symbol} · 1-hour candles',key_prefix+'_1h')
+    if hourly.empty:
+        previous_hourly=hourly.copy()
+        current_hourly=hourly.copy()
+    else:
+        previous_hourly=hourly.loc[hourly.index.date<event].tail(prev_hours) if prev_hours else hourly.iloc[:0]
+        current_hourly=hourly.loc[hourly.index.date==event]
+    available_current=len(current_hourly)
+    if current_hours is not None:
+        current_hourly=current_hourly.head(current_hours)
+    st.caption(f'Previous hourly candles shown: {len(previous_hourly)}/{prev_hours}. '
+               f'Selected-day hourly candles shown: {len(current_hourly)}/{available_current} available. '
+               'The last hourly candle of a session can be shorter than 60 minutes.')
+    if len(previous_hourly)<prev_hours:
+        st.warning('Fewer previous hourly candles were available than requested.')
+    if current_hours is not None and available_current<current_hours:
+        st.warning('Fewer selected-day hourly candles were available than requested.')
+    if available_current==0:
+        st.info('No selected-day hourly data returned.')
+    shown=pd.concat([previous_hourly,current_hourly]).sort_index()
+    intraday_chart(shown,f'{symbol} · 1-hour candles',key_prefix+'_1h')
     if hour_errors:
         st.warning('Hourly data missing for one or more sessions. Yahoo Finance limits historical intraday coverage.')
         with st.expander('Hourly data details'):
