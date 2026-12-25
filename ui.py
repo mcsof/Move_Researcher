@@ -140,18 +140,9 @@ def scan_page(combined=False):
     st.caption(f'Retrieved {len(coverage):,} trading sessions: {coverage.index[0].date()} to {coverage.index[-1].date()}.')
     cols=st.columns(3)
     cols[0].metric('Matching days',len(result)); cols[1].metric('Bullish',int((result.Direction=='Bullish').sum())); cols[2].metric('Bearish',int((result.Direction=='Bearish').sum()))
-    stats_prices=st.session_state.get('scan_statistics_prices')
-    if stats_prices is None:
-        stats_prices=get_prices(symbol,start-timedelta(days=35),end,adjusted)
-    if stats_prices is not None:
-        show_weekday_statistics(stats_prices,symbol,start,end,lo,hi,basis)
-    st.subheader('Matching movement dates')
     order=st.selectbox('Sort results',['Newest first','Oldest first','Largest absolute move'])
     if order=='Largest absolute move': result=result.sort_values('Change (%)',key=lambda x:x.abs(),ascending=False)
     else: result=result.sort_values('Date',ascending=order=='Oldest first')
-    labeled_result=add_calendar_labels(result,'Date')
-    display_table(labeled_result)
-    st.download_button('Download movement dates (CSV)',labeled_result.to_csv(index=False,date_format='%Y-%m-%d'),file_name=f'{symbol}_movement_dates.csv',mime='text/csv')
     if not result.empty and combined:
         choice=st.selectbox('Choose a matching date to investigate',result.Date.tolist(),format_func=lambda d:f'{d:%Y-%m-%d} ({d:%A})  |  {result.loc[result.Date==d,"Change (%)"].iloc[0]:+.2f}%')
         selected=(symbol,choice.date(),adjusted)
@@ -165,6 +156,16 @@ def scan_page(combined=False):
         elif 'scan_candle_selection' in st.session_state:
             st.caption('Click Show candles below to investigate the new date.')
     elif result.empty: st.info('No dates matched your filters. Try a wider percentage range or longer history.')
+    st.divider()
+    stats_prices=st.session_state.get('scan_statistics_prices')
+    if stats_prices is None:
+        stats_prices=get_prices(symbol,start-timedelta(days=35),end,adjusted)
+    if stats_prices is not None:
+        show_weekday_statistics(stats_prices,symbol,start,end,lo,hi,basis)
+    st.subheader('Matching movement dates')
+    labeled_result=add_calendar_labels(result,'Date')
+    display_table(labeled_result)
+    st.download_button('Download movement dates (CSV)',labeled_result.to_csv(index=False,date_format='%Y-%m-%d'),file_name=f'{symbol}_movement_dates.csv',mime='text/csv')
 
 
 def chart(frame,title,event_label=None,event_position=None):
