@@ -194,7 +194,7 @@ def viewer_page():
     st.caption(f'Dividend-adjusted: {adjusted}. Selected-day and selected-week candles are identified separately from the preceding candles.')
     show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix='viewer')
     st.caption('Candle shape labels are simple OHLC geometry rules; a hammer-like or shooting-star-like shape does not establish a reversal pattern without trend context.')
-    intraday_section(symbol,event,adjusted,prev.index[-1].date() if len(prev) else None,key_prefix='viewer')
+    intraday_section(symbol,event,adjusted,list(prev.index.date),key_prefix='viewer')
 
 
 # Intraday timestamps must never pass through clean_prices(), which normalizes
@@ -202,16 +202,17 @@ def viewer_page():
 _INTRADAY_OHLC=['Open','High','Low','Close']
 
 @st.cache_data(ttl=1800,show_spinner=False)
-def download_intraday(symbol,session,interval,adjusted):
+def download_intraday(symbol,session,interval,adjusted,last_session=None):
+    last_session=last_session or session
     raw=yf.Ticker(symbol).history(
-        start=str(session),end=str(session+timedelta(days=1)),
+        start=str(session),end=str(last_session+timedelta(days=1)),
         interval=interval,auto_adjust=adjusted,prepost=False,
         actions=False,raise_errors=True,timeout=20)
     if raw is None or raw.empty:
         return pd.DataFrame(columns=_INTRADAY_OHLC)
     data=raw[_INTRADAY_OHLC].apply(pd.to_numeric,errors='coerce').dropna()
     data.index=pd.DatetimeIndex(data.index)
-    data=data.loc[data.index.date==session]
+    data=data.loc[(data.index.date>=session)&(data.index.date<=last_session)]
     data=data.loc[~data.index.duplicated(keep='last')].sort_index()
     return data.loc[(data>0).all(axis=1)&
                     (data.High>=data[['Open','Close','Low']].max(axis=1))&
@@ -266,45 +267,84 @@ def intraday_chart(frame,title,key):
         frame.rename_axis('Candle start').to_csv(),
         file_name=key+'.csv',mime='text/csv',key=key+'_csv')
 
-def intraday_section(symbol,event,adjusted,prior,key_prefix):
+def select_sessions(frame,sessions):
+    if frame.empty:
+        return frame.copy()
+    return frame.loc[pd.Index(frame.index.date).isin(sessions)].copy()
+
+
+def hourly_for_sessions(symbol,sessions,adjusted):
+    if not sessions:
+        return pd.DataFrame(columns=_INTRADAY_OHLC),[]
+    sessions=sorted(set(sessions))
+    try:
+        data=download_intraday(symbol,sessions[0],'60m',adjusted,last_session=sessions[-1])
+        data=select_sessions(data,sessions)
+        available=set(data.index.date) if not data.empty else set()
+        missing=[f'{d}: no hourly data returned' for d in sessions if d not in available]
+        return data,missing
+    except Exception as exc:
+        # An older start date can cause the entire range to be rejected.
+        # Recover the two most recent requested sessions independently.
+        data,missing=fetch_intraday_sessions(symbol,sessions[-2:],'60m',adjusted)
+        if len(sessions)>2:
+            missing.insert(0,f'Full range unavailable: {str(exc)[:300]}. Tried the last two requested sessions only.')
+        return data,missing
+
+
+def intraday_section(symbol,event,adjusted,prior_dates,key_prefix):
     st.subheader('Intraday candles')
-    scope=st.radio('Trading sessions to display',
+    prior_dates=sorted(set(d for d in prior_dates if d<event))
+    prior=prior_dates[-1] if prior_dates else None
+    n=int(st.number_input('4-hour chart: number of previous trading days',
+        min_value=0,max_value=30,value=3,step=1,key=key_prefix+'_4h_days',
+        help='Choose 0 for the selected date alone. The selected date is always included.'))
+    four_sessions=(prior_dates[-n:] if n else [])+[event]
+    if len(four_sessions)<n+1:
+        st.warning(f'Only {len(four_sessions)-1} of {n} previous trading days are available.')
+    scope=st.radio('1-hour chart: trading sessions to display',
         ['Previous trading day + selected day','Previous trading day only','Selected day only'],
         horizontal=True,key=key_prefix+'_intraday_scope')
-    sessions=[]
+    hour_sessions=[]
     if scope!='Selected day only' and prior is not None:
-        sessions.append(prior)
+        hour_sessions.append(prior)
     if scope!='Previous trading day only':
-        sessions.append(event)
-    if not sessions:
-        st.warning('No previous trading session was found.')
-        return
-    st.caption(f'Sessions: {", ".join(str(x) for x in sessions)}. Regular trading hours only. '
-               'Selected-day candles show what happened during the move, not information available before it.')
+        hour_sessions.append(event)
+    st.caption('Regular trading hours only. Selected-day candles show what happened during the move, '
+               'not information available before it.')
     with st.spinner('Downloading hourly historical candles…'):
-        hourly,hour_errors=fetch_intraday_sessions(symbol,sessions,'60m',adjusted)
+        hourly,hour_errors=hourly_for_sessions(symbol,four_sessions+hour_sessions,adjusted)
     st.markdown('#### 4-hour candles')
-    st.caption('Aggregated from 1-hour data, starting with the first returned hourly candle of each session. '
+    st.caption(f'{len(four_sessions)-1} previous trading days + selected day ({four_sessions[0]} to {event}). '
+               'Aggregated from 1-hour data, anchored to the first returned hourly candle of each session. '
                'The last block may be shorter than four hours; missing hourly data may affect the aggregation.')
-    intraday_chart(four_hour_candles(hourly),f'{symbol} · 4-hour candles',key_prefix+'_4h')
+    intraday_chart(four_hour_candles(select_sessions(hourly,four_sessions)),
+                   f'{symbol} · 4-hour candles',key_prefix+'_4h')
     st.markdown('#### 1-hour candles')
-    intraday_chart(hourly,f'{symbol} · 1-hour candles',key_prefix+'_1h')
+    if not hour_sessions:
+        st.info('No previous trading session was found.')
+    intraday_chart(select_sessions(hourly,hour_sessions),f'{symbol} · 1-hour candles',key_prefix+'_1h')
     if hour_errors:
         st.warning('Hourly data missing for one or more sessions. Yahoo Finance limits historical intraday coverage.')
         with st.expander('Hourly data details'):
             for msg in hour_errors: st.write(msg)
-    st.markdown('#### 1-minute candles')
+    st.markdown('#### 1-minute candles — separate trading sessions')
     if st.checkbox('Load 1-minute candles',value=True,key=key_prefix+'_load_1m'):
-        with st.spinner('Downloading 1-minute historical candles…'):
-            minute,minute_errors=fetch_intraday_sessions(symbol,sessions,'1m',adjusted)
-        intraday_chart(minute,f'{symbol} · 1-minute candles',key_prefix+'_1m')
-        if minute_errors:
-            st.warning('1-minute candles are unavailable for one or more requested sessions. '
-                       'Yahoo Finance only retains a limited recent minute-level history.')
-            with st.expander('Minute data details'):
-                for msg in minute_errors: st.write(msg)
+        for label,session,suffix in [('Previous trading day',prior,'previous'),('Selected day',event,'selected')]:
+            st.markdown(f'##### {label}'+(f' — {session}' if session is not None else ''))
+            if session is None:
+                st.info('No previous trading session was found.')
+                continue
+            with st.spinner(f'Downloading 1-minute candles for {session}…'):
+                minute,minute_errors=fetch_intraday_sessions(symbol,[session],'1m',adjusted)
+            intraday_chart(minute,f'{symbol} · 1-minute candles — {session}',key_prefix+'_1m_'+suffix)
+            if minute_errors:
+                st.warning(f'1-minute candles unavailable for {session}. Yahoo Finance only retains limited recent minute-level history.')
+                with st.expander('Minute data details'):
+                    for msg in minute_errors: st.write(msg)
     st.caption('Historical intraday availability depends on Yahoo Finance. No candles are fabricated or substituted. '
                'An ongoing session may have incomplete candles.')
+
 
 def show_selected_candles(symbol,event,adjusted):
     st.divider()
@@ -327,4 +367,4 @@ def show_selected_candles(symbol,event,adjusted):
         c1.metric('Selected day: close-to-close',f'{100*(row.Close/prior.Close.iloc[-1]-1):+.2f}%')
     c2.metric('Selected day: open-to-close',f'{100*(row.Close/row.Open-1):+.2f}%')
     show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix='scan')
-    intraday_section(symbol,event,adjusted,prior.index[-1].date() if len(prior) else None,key_prefix='scan')
+    intraday_section(symbol,event,adjusted,list(prior.index.date),key_prefix='scan')
