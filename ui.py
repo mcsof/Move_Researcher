@@ -12,14 +12,18 @@ def download(symbol,start,end,adjusted=False):
     return clean_prices(raw)
 
 
-def get_prices(symbol,start,end,adjusted):
+def get_prices(symbol,start,end,adjusted,optional=False):
     try:
         with st.spinner('Downloading daily historical prices…'):
             p=download(symbol,start,end,adjusted)
     except Exception as e:
-        st.error(f'Price download failed: {e}'); return None
+        if not optional:
+            st.error(f'Price download failed: {e}')
+        return None
     if p.empty:
-        st.warning('No daily data returned. Verify the Yahoo Finance ticker and dates, or try again later.'); return None
+        if not optional:
+            st.warning('No daily data returned. Verify the Yahoo Finance ticker and dates, or try again later.')
+        return None
     return p
 
 
@@ -224,13 +228,12 @@ def show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_p
     for name,frame,count,before,after,label in [
         ('Daily',daily_all,days,len(daily),next_days,'Selected day'),
         ('Weekly',weekly_all,weeks,len(weekly),next_weeks,'Selected week / block')]:
-        st.subheader(f'{name} candles — previous {count} + {label.lower()} + next {after}')
-        if name=='Weekly': st.caption(mode)
         actual_after=len(frame)-before-1
+        next_label=f' + next {actual_after}' if actual_after else ''
+        st.subheader(f'{name} candles — previous {before} + {label.lower()}{next_label}')
+        if name=='Weekly': st.caption(mode)
         if before<count:
             st.warning(f'Only {before} of {count} preceding candles available.')
-        if actual_after<after:
-            st.warning(f'Only {actual_after} of {after} following candles available.')
         chart(frame,f'{symbol} — {name.lower()} candles including {event}',event_label=label,event_position=before)
         table=describe(frame)
         if not show_move:
@@ -385,8 +388,6 @@ def intraday_section(symbol,event,adjusted,prior_dates,key_prefix,future_dates=N
     four_sessions=before_four+[event]+after_four
     if len(before_four)<n:
         st.warning(f'Only {len(before_four)} of {n} previous trading days are available.')
-    if len(after_four)<next_4h:
-        st.warning(f'Only {len(after_four)} of {next_4h} following trading days are available.')
     st.markdown('**1-hour chart settings**')
     c1,c2=st.columns(2)
     prev_hours=int(c1.number_input('Number of previous hourly candles',
@@ -402,9 +403,20 @@ def intraday_section(symbol,event,adjusted,prior_dates,key_prefix,future_dates=N
     st.caption('Regular trading hours only. Selected-day candles show what happened during the move, '
                'not information available before it.')
     with st.spinner('Downloading hourly historical candles…'):
-        hourly,hour_errors=hourly_for_sessions(symbol,four_sessions+hour_sessions,adjusted)
+        hourly,hour_errors=hourly_for_sessions(symbol,before_four+[event]+hour_sessions,adjusted)
+        if after_four:
+            try:
+                optional_hourly,_=hourly_for_sessions(symbol,after_four,adjusted)
+                if not optional_hourly.empty:
+                    hourly=pd.concat([hourly,optional_hourly]).sort_index() if not hourly.empty else optional_hourly
+                    hourly=hourly.loc[~hourly.index.duplicated(keep='last')]
+            except Exception:
+                pass
+    available_after=set(hourly.index.date).intersection(after_four) if not hourly.empty else set()
+    actual_four=before_four+[event]+sorted(available_after)
+    next_label=f' + {len(available_after)} following trading days' if available_after else ''
     st.markdown('#### 4-hour candles')
-    st.caption(f'{len(before_four)} previous trading days + selected day + {len(after_four)} following trading days ({four_sessions[0]} to {four_sessions[-1]}). '
+    st.caption(f'{len(before_four)} previous trading days + selected day{next_label} ({actual_four[0]} to {actual_four[-1]}). '
                'Aggregated from 1-hour data, anchored to the first returned hourly candle of each session. '
                'The last block may be shorter than four hours; missing hourly data may affect the aggregation.')
     intraday_chart(four_hour_candles(select_sessions(hourly,four_sessions)),
@@ -477,7 +489,7 @@ def show_selected_candles(symbol,event,adjusted,key_prefix='scan',show_move=True
     future=p.iloc[:0]
     end=min(event+timedelta(days=horizon),date.today())
     if end>event:
-        extra=get_prices(symbol,event+timedelta(days=1),end,adjusted)
+        extra=get_prices(symbol,event+timedelta(days=1),end,adjusted,optional=True)
         if extra is not None:
             future=extra.loc[extra.index>pd.Timestamp(event)]
     if show_move:
