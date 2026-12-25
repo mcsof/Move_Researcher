@@ -163,71 +163,79 @@ def scan_page(combined=False):
     elif result.empty: st.info('No dates matched your filters. Try a wider percentage range or longer history.')
 
 
-def chart(frame,title,event_label=None):
+def chart(frame,title,event_label=None,event_position=None):
     if frame.empty: st.warning('Not enough historical data for this chart.'); return
     labels=[pd.Timestamp(x).strftime('%Y-%m-%d') for x in frame.End]
     fig=go.Figure(go.Candlestick(x=labels,open=frame.Open,high=frame.High,low=frame.Low,close=frame.Close,increasing_line_color='#169b62',decreasing_line_color='#dc4545',name='OHLC'))
     fig.update_layout(title=title,height=430,margin=dict(l=12,r=12,t=52,b=12),xaxis=dict(type='category',rangeslider_visible=False,title='Trading session / block end'),yaxis_title='Price (quote currency)',showlegend=False)
     if event_label:
-        fig.add_annotation(x=labels[-1],y=1.01,yref='paper',text=event_label,
+        pos=len(labels)-1 if event_position is None else event_position
+        fig.add_annotation(x=labels[pos],y=1.01,yref='paper',text=event_label,
             showarrow=False,yanchor='bottom',font=dict(color='#d97706',size=13))
         fig.update_layout(margin=dict(l=12,r=12,t=85,b=12))
     st.plotly_chart(fig,use_container_width=True)
 
 
-def event_candle_frames(p,event,daily,weekly,mode,symbol,adjusted,full_week):
+def event_candle_frames(p,event,daily,weekly,mode,full_week,future,next_days,next_weeks):
     event_ts=pd.Timestamp(event)
+    future=future.loc[future.index>event_ts].sort_index()
+    all_prices=pd.concat([p.loc[p.index<=event_ts],future]).sort_index()
+    all_prices=all_prices.loc[~all_prices.index.duplicated(keep='last')]
     event_daily=p.loc[[event_ts]].copy()
     event_daily['Start']=event_daily.index
     event_daily['End']=event_daily.index
-    daily_all=pd.concat([daily,event_daily])
+    following_daily=future.head(next_days).copy()
+    following_daily['Start']=following_daily.index
+    following_daily['End']=following_daily.index
+    daily_all=pd.concat([daily,event_daily,following_daily])
     if mode=='Completed calendar weeks':
         week=event_ts.to_period('W-FRI')
-        current=p.loc[p.index.to_period('W-FRI')==week]
-        target=week.end_time.date()
+        current=all_prices.loc[all_prices.index.to_period('W-FRI')==week]
+        after=all_prices.loc[all_prices.index.to_period('W-FRI')>week]
+        next_blocks=[aggregate(block) for _,block in after.groupby(after.index.to_period('W-FRI'))][:next_weeks]
     else:
-        current=p.loc[p.index>=event_ts].head(5)
-        target=event+timedelta(days=14)
-    # Fetch subsequent sessions only when explicitly displaying the full event week.
-    # Previous candles always remain strictly before the selected date.
-    if full_week and event<min(target,date.today()):
-        extra=get_prices(symbol,event+timedelta(days=1),min(target,date.today()),adjusted)
-        if extra is not None:
-            current=pd.concat([current,extra.loc[extra.index>event_ts]]).sort_index()
-            if mode=='Completed calendar weeks':
-                current=current.loc[current.index.to_period('W-FRI')==week]
-            else:
-                current=current.head(5)
-        else:
-            st.caption('Later sessions unavailable; the event-week candle uses available data only.')
-    current=current.loc[~current.index.duplicated(keep='last')]
+        all_from_event=all_prices.loc[all_prices.index>=event_ts]
+        current=all_from_event.head(5)
+        after=all_from_event.iloc[5:]
+        next_blocks=[aggregate(after.iloc[i:i+5]) for i in range(0,min(len(after),5*next_weeks),5)]
     if not full_week:
         current=current.loc[current.index<=event_ts]
     event_week=pd.DataFrame([aggregate(current)],columns=weekly.columns)
     event_week.index=pd.DatetimeIndex(event_week.End,name='Date')
-    weekly_all=pd.concat([weekly,event_week])
-    st.caption(f'Highlighted event week / block: {current.index[0].date()} to {current.index[-1].date()}. '
-        + ('Includes available sessions after the selected date; for retrospective analysis only.' if full_week
-           else 'Uses data only through the selected date.'))
+    following_weekly=pd.DataFrame(next_blocks,columns=weekly.columns)
+    following_weekly.index=pd.DatetimeIndex(following_weekly.End,name='Date')
+    weekly_all=pd.concat([weekly,event_week,following_weekly])
+    st.caption(f'Selected week / block: {current.index[0].date()} to {current.index[-1].date()}. '
+        + ('Full available event week; may include sessions after the selected day.' if full_week
+           else 'Event-week candle uses data only through the selected day.')
+        + ' Following weeks use available historical sessions; the most recent block may be incomplete.')
     return daily_all,weekly_all
 
 
-def show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix,show_move=True):
+def show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix,
+                      show_move=True,future=None,next_days=0,next_weeks=0):
     scope=st.radio('Selected-week candle',
         ['Full selected week (available sessions)','Only through selected day'],
         horizontal=True,key=key_prefix+'_event_week_scope',
         help='Full calendar week includes later sessions in that week. In rolling mode, the event block starts on the selected day and contains up to five sessions.')
-    daily_all,weekly_all=event_candle_frames(p,event,daily,weekly,mode,symbol,adjusted,scope.startswith('Full'))
-    for name,frame,count,label in [('Daily',daily_all,days,'Selected day'),('Weekly',weekly_all,weeks,'Selected week / block')]:
-        st.subheader(f'{name} candles — previous {count} + {label.lower()}')
+    if future is None:
+        future=p.iloc[:0]
+    daily_all,weekly_all=event_candle_frames(p,event,daily,weekly,mode,scope.startswith('Full'),future,next_days,next_weeks)
+    for name,frame,count,before,after,label in [
+        ('Daily',daily_all,days,len(daily),next_days,'Selected day'),
+        ('Weekly',weekly_all,weeks,len(weekly),next_weeks,'Selected week / block')]:
+        st.subheader(f'{name} candles — previous {count} + {label.lower()} + next {after}')
         if name=='Weekly': st.caption(mode)
-        if len(frame)<count+1:
-            st.warning(f'Only {len(frame)-1} of {count} preceding candles available.')
-        chart(frame,f'{symbol} — {name.lower()} candles including {event}',event_label=label)
+        actual_after=len(frame)-before-1
+        if before<count:
+            st.warning(f'Only {before} of {count} preceding candles available.')
+        if actual_after<after:
+            st.warning(f'Only {actual_after} of {after} following candles available.')
+        chart(frame,f'{symbol} — {name.lower()} candles including {event}',event_label=label,event_position=before)
         table=describe(frame)
         if not show_move:
             table=table.drop(columns=['Body change (%)'],errors='ignore')
-        table.insert(0,'Period',['Previous']*(len(table)-1)+[label])
+        table.insert(0,'Period',['Previous']*before+[label]+['Next']*actual_after)
         table=add_calendar_labels(table,'End') if name=='Daily' else add_weekly_labels(table)
         st.write('Candle sequence: '+' → '.join(table.Shape))
         display_table(table)
@@ -308,7 +316,7 @@ def fetch_intraday_sessions(symbol,sessions,interval,adjusted):
     result=pd.concat(pieces).sort_index()
     return result.loc[~result.index.duplicated(keep='last')],missing
 
-def intraday_chart(frame,title,key):
+def intraday_chart(frame,title,key,event=None):
     if frame.empty:
         st.info('No historical candles available for this timeframe.')
         return
@@ -323,10 +331,21 @@ def intraday_chart(frame,title,key):
         xaxis=dict(type='category',rangeslider_visible=False,nticks=9,
                    title=f'Candle start ({tz}); non-trading gaps omitted'),
         yaxis_title='Price (quote currency)',showlegend=False)
+    if event is not None:
+        positions=[i for i,d in enumerate(frame.index.date) if d==event]
+        if positions:
+            fig.add_shape(type='rect',xref='x',yref='paper',x0=positions[0]-.5,x1=positions[-1]+.5,
+                          y0=0,y1=1,fillcolor='#eab308',opacity=.12,line_width=0,layer='below')
+            fig.add_annotation(x=labels[positions[0]],y=1.01,yref='paper',text='Selected day',
+                               showarrow=False,yanchor='bottom',font=dict(color='#d97706',size=12))
+            fig.update_layout(margin=dict(l=12,r=12,t=80,b=12))
     st.plotly_chart(fig,use_container_width=True,key=key)
     st.caption(f'{len(frame):,} candles. Times shown in {tz}.')
+    export=add_calendar_labels(frame.rename_axis('Candle start').reset_index(),'Candle start')
+    if event is not None:
+        export.insert(0,'Period',['Previous' if d<event else 'Next' if d>event else 'Selected day' for d in frame.index.date])
     st.download_button('Download '+title.split(' · ')[-1]+' (CSV)',
-        add_calendar_labels(frame.rename_axis('Candle start').reset_index(),'Candle start').to_csv(index=False),
+        export.to_csv(index=False),
         file_name=key+'.csv',mime='text/csv',key=key+'_csv')
 
 def select_sessions(frame,sessions):
@@ -354,16 +373,20 @@ def hourly_for_sessions(symbol,sessions,adjusted):
         return data,missing
 
 
-def intraday_section(symbol,event,adjusted,prior_dates,key_prefix):
+def intraday_section(symbol,event,adjusted,prior_dates,key_prefix,future_dates=None,next_4h=0):
     st.subheader('Intraday candles')
     prior_dates=sorted(set(d for d in prior_dates if d<event))
     prior=prior_dates[-1] if prior_dates else None
     n=int(st.number_input('4-hour chart: number of previous trading days',
         min_value=0,max_value=30,value=3,step=1,key=key_prefix+'_4h_days',
         help='Choose 0 for the selected date alone. The selected date is always included.'))
-    four_sessions=(prior_dates[-n:] if n else [])+[event]
-    if len(four_sessions)<n+1:
-        st.warning(f'Only {len(four_sessions)-1} of {n} previous trading days are available.')
+    before_four=prior_dates[-n:] if n else []
+    after_four=sorted(set(d for d in (future_dates or []) if d>event))[:next_4h]
+    four_sessions=before_four+[event]+after_four
+    if len(before_four)<n:
+        st.warning(f'Only {len(before_four)} of {n} previous trading days are available.')
+    if len(after_four)<next_4h:
+        st.warning(f'Only {len(after_four)} of {next_4h} following trading days are available.')
     st.markdown('**1-hour chart settings**')
     c1,c2=st.columns(2)
     prev_hours=int(c1.number_input('Number of previous hourly candles',
@@ -381,11 +404,11 @@ def intraday_section(symbol,event,adjusted,prior_dates,key_prefix):
     with st.spinner('Downloading hourly historical candles…'):
         hourly,hour_errors=hourly_for_sessions(symbol,four_sessions+hour_sessions,adjusted)
     st.markdown('#### 4-hour candles')
-    st.caption(f'{len(four_sessions)-1} previous trading days + selected day ({four_sessions[0]} to {event}). '
+    st.caption(f'{len(before_four)} previous trading days + selected day + {len(after_four)} following trading days ({four_sessions[0]} to {four_sessions[-1]}). '
                'Aggregated from 1-hour data, anchored to the first returned hourly candle of each session. '
                'The last block may be shorter than four hours; missing hourly data may affect the aggregation.')
     intraday_chart(four_hour_candles(select_sessions(hourly,four_sessions)),
-                   f'{symbol} · 4-hour candles',key_prefix+'_4h')
+                   f'{symbol} · 4-hour candles',key_prefix+'_4h',event=event)
     st.markdown('#### 1-hour candles')
     if hourly.empty:
         previous_hourly=hourly.copy()
@@ -435,6 +458,10 @@ def show_selected_candles(symbol,event,adjusted,key_prefix='scan',show_move=True
     c1,c2=st.columns(2)
     days=c1.number_input('Previous daily candles',1,60,3,key=key_prefix+'_daily_count')
     weeks=c2.number_input('Previous weekly candles',1,52,3,key=key_prefix+'_weekly_count')
+    next_days=int(c1.number_input('Next daily candles',0,60,1,key=key_prefix+'_next_days'))
+    next_weeks=int(c2.number_input('Next weekly candles',0,52,1,key=key_prefix+'_next_weeks'))
+    next_4h=int(st.number_input('4-hour chart: number of next trading days',0,30,1,key=key_prefix+'_next_4h'))
+    st.caption('Set next candles to 0 to hide following periods. Following candles are historical outcomes, not predictions.')
     mode=st.radio('Weekly candle definition',
         ['Completed calendar weeks','Rolling 5-session blocks'],key=key_prefix+'_week_mode')
     p=get_prices(symbol,event-timedelta(days=max(100,int(weeks)*9+40,int(days)*3+40)),event,adjusted)
@@ -446,6 +473,13 @@ def show_selected_candles(symbol,event,adjusted,key_prefix='scan',show_move=True
         return
     daily,weekly=previous(p,event,int(days),int(weeks),mode)
     prior=p.loc[p.index<pd.Timestamp(event)]
+    horizon=max(14,next_days*3+14,next_weeks*10+21,next_4h*3+14)
+    future=p.iloc[:0]
+    end=min(event+timedelta(days=horizon),date.today())
+    if end>event:
+        extra=get_prices(symbol,event+timedelta(days=1),end,adjusted)
+        if extra is not None:
+            future=extra.loc[extra.index>pd.Timestamp(event)]
     if show_move:
         row=p.loc[pd.Timestamp(event)]
         c1,c2=st.columns(2)
@@ -455,6 +489,8 @@ def show_selected_candles(symbol,event,adjusted,key_prefix='scan',show_move=True
     st.caption(f'Dividend-adjusted: {adjusted}. Selected-day and selected-week candles are identified separately from the preceding candles.')
     if event==date.today():
         st.warning('Today’s candle may not yet be final.')
-    show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix=key_prefix,show_move=show_move)
+    show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix=key_prefix,show_move=show_move,
+                      future=future,next_days=next_days,next_weeks=next_weeks)
     st.caption('Candle shape labels are simple OHLC geometry rules; a hammer-like or shooting-star-like shape does not establish a reversal pattern without trend context.')
-    intraday_section(symbol,event,adjusted,list(prior.index.date),key_prefix=key_prefix)
+    intraday_section(symbol,event,adjusted,list(prior.index.date),key_prefix=key_prefix,
+                     future_dates=list(future.index.date),next_4h=next_4h)
