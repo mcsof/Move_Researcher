@@ -59,6 +59,46 @@ def display_table(frame):
         **{c:st.column_config.NumberColumn(format='%.4f') for c in ['Previous close','Open','High','Low','Close']}})
 
 
+def weekday_statistics(prices,start,end,minimum,maximum,basis):
+    # Calculate returns before restricting dates so the first selected session
+    # can use the preceding close from the warm-up history.
+    ref=prices.Close.shift(1) if basis=='Close to previous close' else prices.Open
+    change=(100*(prices.Close/ref-1)).replace([float('inf'),float('-inf')],float('nan'))
+    change=change.loc[(change.index>=pd.Timestamp(start))&(change.index<=pd.Timestamp(end))].dropna()
+    band=change.abs()>=minimum-1e-9
+    if maximum is not None:
+        band &= change.abs()<=maximum+1e-9
+    weekdays=['Monday','Tuesday','Wednesday','Thursday','Friday']
+    for name in ['Saturday','Sunday']:
+        if (change.index.day_name()==name).any():
+            weekdays.append(name)
+    records=[]
+    for name in weekdays+['Total']:
+        mask=(change.index.day_name()==name) if name!='Total' else pd.Series(True,index=change.index)
+        values=change.loc[mask]
+        hits=values.loc[band.reindex(values.index)]
+        count=len(values)
+        up=int((values>0).sum()); down=int((values<0).sum())
+        records.append({'Weekday':name,'Trading days':count,'Bullish days':up,'Bearish days':down,
+            'Flat days':count-up-down,'Bullish (%)':round(100*up/count,2) if count else None,
+            'Bearish (%)':round(100*down/count,2) if count else None,
+            'Bullish in range':int((hits>0).sum()),'Bearish in range':int((hits<0).sum())})
+    return pd.DataFrame(records)
+
+
+def show_weekday_statistics(prices,symbol,start,end,minimum,maximum,basis):
+    stats=weekday_statistics(prices,start,end,minimum,maximum,basis)
+    band=f'{minimum:g}% and above' if maximum is None else f'{minimum:g}–{maximum:g}%'
+    st.subheader('Weekday bullish / bearish statistics')
+    st.caption(f'{symbol} | {start} to {end} | {basis}. All trading days are counted, regardless of the direction filter. '
+               f'The last two columns count only moves of {band}, in both directions. Flat sessions count in the denominator.')
+    st.dataframe(stats,hide_index=True,use_container_width=True,column_config={
+        'Bullish (%)':st.column_config.NumberColumn(format='%.2f%%'),
+        'Bearish (%)':st.column_config.NumberColumn(format='%.2f%%')})
+    st.download_button('Download weekday statistics (CSV)',stats.to_csv(index=False),
+        file_name=f'{symbol}_{start}_{end}_weekday_statistics.csv',mime='text/csv',key='scan_weekday_csv')
+
+
 def scan_page(combined=False):
     st.title('1 · Large-move date finder')
     st.write('Find every daily upward or downward move within your selected percentage range.')
@@ -77,12 +117,14 @@ def scan_page(combined=False):
         submit=st.form_submit_button('Find movement dates',type='primary')
     if submit:
         st.session_state.pop('scan_result',None)
+        st.session_state.pop('scan_statistics_prices',None)
         if not symbol or start>end or (not no_max and lo>hi):
             st.error('Enter a ticker, a valid date range and a maximum at least as large as the minimum.')
         else:
             p=get_prices(symbol,start-timedelta(days=35),end,adjusted)
             if p is not None:
                 result=scan(p,start,end,lo,None if no_max else hi,direction,basis)
+                st.session_state['scan_statistics_prices']=p
                 st.session_state['scan_result']=(symbol,start,end,lo,None if no_max else hi,direction,basis,adjusted,p.loc[(p.index>=pd.Timestamp(start))&(p.index<=pd.Timestamp(end))],result)
     if 'scan_result' not in st.session_state: return
     symbol,start,end,lo,hi,direction,basis,adjusted,coverage,result=st.session_state['scan_result']
@@ -94,6 +136,12 @@ def scan_page(combined=False):
     st.caption(f'Retrieved {len(coverage):,} trading sessions: {coverage.index[0].date()} to {coverage.index[-1].date()}.')
     cols=st.columns(3)
     cols[0].metric('Matching days',len(result)); cols[1].metric('Bullish',int((result.Direction=='Bullish').sum())); cols[2].metric('Bearish',int((result.Direction=='Bearish').sum()))
+    stats_prices=st.session_state.get('scan_statistics_prices')
+    if stats_prices is None:
+        stats_prices=get_prices(symbol,start-timedelta(days=35),end,adjusted)
+    if stats_prices is not None:
+        show_weekday_statistics(stats_prices,symbol,start,end,lo,hi,basis)
+    st.subheader('Matching movement dates')
     order=st.selectbox('Sort results',['Newest first','Oldest first','Largest absolute move'])
     if order=='Largest absolute move': result=result.sort_values('Change (%)',key=lambda x:x.abs(),ascending=False)
     else: result=result.sort_values('Date',ascending=order=='Oldest first')
