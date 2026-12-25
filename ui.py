@@ -80,6 +80,7 @@ def scan_page(combined=False):
             st.session_state['scan_candle_selection']=selected
             st.session_state['viewer_symbol']=symbol; st.session_state['viewer_date']=choice.date(); st.session_state['viewer_adjusted']=adjusted
             st.session_state.pop('viewer_result',None)
+            st.session_state.pop('viewer_direct_selection',None)
         if st.session_state.get('scan_candle_selection')==selected:
             show_selected_candles(symbol,choice.date(),adjusted)
         elif 'scan_candle_selection' in st.session_state:
@@ -136,7 +137,7 @@ def event_candle_frames(p,event,daily,weekly,mode,symbol,adjusted,full_week):
     return daily_all,weekly_all
 
 
-def show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix):
+def show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix,show_move=True):
     scope=st.radio('Selected-week candle',
         ['Full selected week (available sessions)','Only through selected day'],
         horizontal=True,key=key_prefix+'_event_week_scope',
@@ -149,6 +150,8 @@ def show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_p
             st.warning(f'Only {len(frame)-1} of {count} preceding candles available.')
         chart(frame,f'{symbol} — {name.lower()} candles including {event}',event_label=label)
         table=describe(frame)
+        if not show_move:
+            table=table.drop(columns=['Body change (%)'],errors='ignore')
         table.insert(0,'Period',['Previous']*(len(table)-1)+[label])
         st.write('Candle sequence: '+' → '.join(table.Shape))
         display_table(table)
@@ -159,42 +162,25 @@ def show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_p
 
 
 def viewer_page():
-    st.title('2 · Historical candle viewer')
-    st.write('Choose any trading date. Examine preceding daily and weekly candles together with the selected day and week.')
+    st.title('2 · Direct stock and date analyzer')
+    st.write('Enter a ticker and any trading date to view all candle timeframes directly. No percentage filter or movement scan is needed.')
     with st.form('viewer_inputs'):
-        symbol=st.text_input('Yahoo Finance stock ticker',value='NVDA',key='viewer_symbol').strip().upper()
-        event=st.date_input('Date to investigate',value=date.today()-timedelta(days=1),min_value=date(1900,1,1),max_value=date.today(),key='viewer_date')
         c1,c2=st.columns(2)
-        days=c1.number_input('Previous trading days',min_value=1,max_value=60,value=3,step=1)
-        weeks=c2.number_input('Previous weeks',min_value=1,max_value=52,value=3,step=1)
-        mode=st.radio('Weekly candle definition',['Completed calendar weeks','Rolling 5-session blocks'],help='Previous calendar weeks end Friday; the selected week is appended separately. Previous rolling blocks contain five trading sessions each; the selected block starts on the event day.')
-        adjusted=st.checkbox('Adjust prices for dividends as well as splits',value=False,key='viewer_adjusted')
-        submit=st.form_submit_button('Show candles',type='primary')
+        symbol=c1.text_input('Stock ticker',value='NVDA',key='viewer_symbol').strip().upper()
+        event=c2.date_input('Date to investigate',value=date.today()-timedelta(days=1),
+            min_value=date(1900,1,1),max_value=date.today(),key='viewer_date')
+        with st.expander('Optional price settings'):
+            adjusted=st.checkbox('Adjust prices for dividends as well as splits',value=False,key='viewer_adjusted')
+        submit=st.form_submit_button('Show all candles',type='primary')
     if submit:
-        st.session_state.pop('viewer_result',None)
-        if not symbol: st.error('Enter a stock ticker.')
+        st.session_state.pop('viewer_direct_selection',None)
+        if not symbol:
+            st.error('Enter a stock ticker.')
         else:
-            p=get_prices(symbol,event-timedelta(days=max(100,int(weeks)*9+40,int(days)*3+40)),event,adjusted)
-            if p is not None:
-                if pd.Timestamp(event) not in p.index:
-                    before=p.loc[p.index<pd.Timestamp(event)]
-                    hint=f' Last available trading date: {before.index[-1].date()}.' if len(before) else ''
-                    st.warning('No trading session found for the selected date. It may be a weekend, holiday or missing data.'+hint)
-                    st.session_state.pop('viewer_result',None)
-                else:
-                    daily,weekly=previous(p,event,int(days),int(weeks),mode)
-                    st.session_state['viewer_result']=(symbol,event,int(days),int(weeks),mode,adjusted,p,daily,weekly)
-    if 'viewer_result' not in st.session_state: return
-    symbol,event,days,weeks,mode,adjusted,p,daily,weekly=st.session_state['viewer_result']
-    st.subheader(f'{symbol} · Event date {event}')
-    if event==date.today(): st.warning('Today’s event candle may not yet be final.')
-    row=p.loc[pd.Timestamp(event)]; prev=p.loc[p.index<pd.Timestamp(event)]
-    move=100*(row.Close/prev.Close.iloc[-1]-1) if len(prev) else None
-    c=st.columns(3); c[0].metric('Close-to-close move',f'{move:+.2f}%' if move is not None else 'N/A'); c[1].metric('Open-to-close move',f'{100*(row.Close/row.Open-1):+.2f}%'); c[2].metric('Event close',f'{row.Close:,.4f}')
-    st.caption(f'Dividend-adjusted: {adjusted}. Selected-day and selected-week candles are identified separately from the preceding candles.')
-    show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix='viewer')
-    st.caption('Candle shape labels are simple OHLC geometry rules; a hammer-like or shooting-star-like shape does not establish a reversal pattern without trend context.')
-    intraday_section(symbol,event,adjusted,list(prev.index.date),key_prefix='viewer')
+            st.session_state['viewer_direct_selection']=(symbol,event,adjusted)
+    selected=st.session_state.get('viewer_direct_selection')
+    if selected is not None:
+        show_selected_candles(*selected,key_prefix='viewer',show_move=False)
 
 
 # Intraday timestamps must never pass through clean_prices(), which normalizes
@@ -367,25 +353,32 @@ def intraday_section(symbol,event,adjusted,prior_dates,key_prefix):
                'An ongoing session may have incomplete candles.')
 
 
-def show_selected_candles(symbol,event,adjusted):
+def show_selected_candles(symbol,event,adjusted,key_prefix='scan',show_move=True):
     st.divider()
     st.header(f'{symbol} — Candle analysis for {event}')
     c1,c2=st.columns(2)
-    days=c1.number_input('Previous daily candles',1,60,3,key='scan_daily_count')
-    weeks=c2.number_input('Previous weekly candles',1,52,3,key='scan_weekly_count')
+    days=c1.number_input('Previous daily candles',1,60,3,key=key_prefix+'_daily_count')
+    weeks=c2.number_input('Previous weekly candles',1,52,3,key=key_prefix+'_weekly_count')
     mode=st.radio('Weekly candle definition',
-        ['Completed calendar weeks','Rolling 5-session blocks'],key='scan_week_mode')
+        ['Completed calendar weeks','Rolling 5-session blocks'],key=key_prefix+'_week_mode')
     p=get_prices(symbol,event-timedelta(days=max(100,int(weeks)*9+40,int(days)*3+40)),event,adjusted)
     if p is None: return
     if pd.Timestamp(event) not in p.index:
-        st.warning('No daily candle for this date.')
+        before=p.loc[p.index<pd.Timestamp(event)]
+        hint=f' Last available trading date: {before.index[-1].date()}.' if len(before) else ''
+        st.warning('No daily candle for this date. It may be a weekend, holiday or missing data.'+hint)
         return
     daily,weekly=previous(p,event,int(days),int(weeks),mode)
     prior=p.loc[p.index<pd.Timestamp(event)]
-    row=p.loc[pd.Timestamp(event)]
-    c1,c2=st.columns(2)
-    if len(prior):
-        c1.metric('Selected day: close-to-close',f'{100*(row.Close/prior.Close.iloc[-1]-1):+.2f}%')
-    c2.metric('Selected day: open-to-close',f'{100*(row.Close/row.Open-1):+.2f}%')
-    show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix='scan')
-    intraday_section(symbol,event,adjusted,list(prior.index.date),key_prefix='scan')
+    if show_move:
+        row=p.loc[pd.Timestamp(event)]
+        c1,c2=st.columns(2)
+        if len(prior):
+            c1.metric('Selected day: close-to-close',f'{100*(row.Close/prior.Close.iloc[-1]-1):+.2f}%')
+        c2.metric('Selected day: open-to-close',f'{100*(row.Close/row.Open-1):+.2f}%')
+    st.caption(f'Dividend-adjusted: {adjusted}. Selected-day and selected-week candles are identified separately from the preceding candles.')
+    if event==date.today():
+        st.warning('Today’s candle may not yet be final.')
+    show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix=key_prefix,show_move=show_move)
+    st.caption('Candle shape labels are simple OHLC geometry rules; a hammer-like or shooting-star-like shape does not establish a reversal pattern without trend context.')
+    intraday_section(symbol,event,adjusted,list(prior.index.date),key_prefix=key_prefix)
