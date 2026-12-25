@@ -21,7 +21,9 @@ SP500_SOURCE='https://datahub.io/core/s-and-p-500-companies/_r/-/data/constituen
 COLUMNS=['Date','Ticker','Previous close','Open','High','Low','Close','Change (%)','Direction']
 
 def parse_tickers(text):
-    return list(dict.fromkeys(x.upper().replace('.','-') for x in re.split(r'[,;\s]+',text.strip()) if x))
+    symbols=[x.upper() for x in re.split(r'[,;\s]+',text.strip()) if x]
+    aliases={'BRK.B':'BRK-B','BRK.A':'BRK-A','BF.B':'BF-B','BF.A':'BF-A'}
+    return list(dict.fromkeys(aliases.get(x,x) for x in symbols))
 
 @st.cache_data(ttl=86400,show_spinner=False)
 def sp500_tickers():
