@@ -4,7 +4,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
-from core import clean_prices,scan,previous,describe
+from core import clean_prices,scan,previous,describe,aggregate
 
 @st.cache_data(ttl=1800,show_spinner=False)
 def download(symbol,start,end,adjusted=False):
@@ -87,24 +87,87 @@ def scan_page(combined=False):
     elif result.empty: st.info('No dates matched your filters. Try a wider percentage range or longer history.')
 
 
-def chart(frame,title):
+def chart(frame,title,event_label=None):
     if frame.empty: st.warning('Not enough historical data for this chart.'); return
     labels=[pd.Timestamp(x).strftime('%Y-%m-%d') for x in frame.End]
     fig=go.Figure(go.Candlestick(x=labels,open=frame.Open,high=frame.High,low=frame.Low,close=frame.Close,increasing_line_color='#169b62',decreasing_line_color='#dc4545',name='OHLC'))
     fig.update_layout(title=title,height=430,margin=dict(l=12,r=12,t=52,b=12),xaxis=dict(type='category',rangeslider_visible=False,title='Trading session / block end'),yaxis_title='Price (quote currency)',showlegend=False)
+    if event_label:
+        fig.add_annotation(x=labels[-1],y=1.01,yref='paper',text=event_label,
+            showarrow=False,yanchor='bottom',font=dict(color='#d97706',size=13))
+        fig.update_layout(margin=dict(l=12,r=12,t=85,b=12))
     st.plotly_chart(fig,use_container_width=True)
+
+
+def event_candle_frames(p,event,daily,weekly,mode,symbol,adjusted,full_week):
+    event_ts=pd.Timestamp(event)
+    event_daily=p.loc[[event_ts]].copy()
+    event_daily['Start']=event_daily.index
+    event_daily['End']=event_daily.index
+    daily_all=pd.concat([daily,event_daily])
+    if mode=='Completed calendar weeks':
+        week=event_ts.to_period('W-FRI')
+        current=p.loc[p.index.to_period('W-FRI')==week]
+        target=week.end_time.date()
+    else:
+        current=p.loc[p.index>=event_ts].head(5)
+        target=event+timedelta(days=14)
+    # Fetch subsequent sessions only when explicitly displaying the full event week.
+    # Previous candles always remain strictly before the selected date.
+    if full_week and event<min(target,date.today()):
+        extra=get_prices(symbol,event+timedelta(days=1),min(target,date.today()),adjusted)
+        if extra is not None:
+            current=pd.concat([current,extra.loc[extra.index>event_ts]]).sort_index()
+            if mode=='Completed calendar weeks':
+                current=current.loc[current.index.to_period('W-FRI')==week]
+            else:
+                current=current.head(5)
+        else:
+            st.caption('Later sessions unavailable; the event-week candle uses available data only.')
+    current=current.loc[~current.index.duplicated(keep='last')]
+    if not full_week:
+        current=current.loc[current.index<=event_ts]
+    event_week=pd.DataFrame([aggregate(current)],columns=weekly.columns)
+    event_week.index=pd.DatetimeIndex(event_week.End,name='Date')
+    weekly_all=pd.concat([weekly,event_week])
+    st.caption(f'Highlighted event week / block: {current.index[0].date()} to {current.index[-1].date()}. '
+        + ('Includes available sessions after the selected date; for retrospective analysis only.' if full_week
+           else 'Uses data only through the selected date.'))
+    return daily_all,weekly_all
+
+
+def show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix):
+    scope=st.radio('Selected-week candle',
+        ['Full selected week (available sessions)','Only through selected day'],
+        horizontal=True,key=key_prefix+'_event_week_scope',
+        help='Full calendar week includes later sessions in that week. In rolling mode, the event block starts on the selected day and contains up to five sessions.')
+    daily_all,weekly_all=event_candle_frames(p,event,daily,weekly,mode,symbol,adjusted,scope.startswith('Full'))
+    for name,frame,count,label in [('Daily',daily_all,days,'Selected day'),('Weekly',weekly_all,weeks,'Selected week / block')]:
+        st.subheader(f'{name} candles — previous {count} + {label.lower()}')
+        if name=='Weekly': st.caption(mode)
+        if len(frame)<count+1:
+            st.warning(f'Only {len(frame)-1} of {count} preceding candles available.')
+        chart(frame,f'{symbol} — {name.lower()} candles including {event}',event_label=label)
+        table=describe(frame)
+        table.insert(0,'Period',['Previous']*(len(table)-1)+[label])
+        st.write('Candle sequence: '+' → '.join(table.Shape))
+        display_table(table)
+        st.download_button(f'Download {name.lower()} candles (CSV)',
+            table.to_csv(index=False,date_format='%Y-%m-%d'),
+            file_name=f'{symbol}_{event}_{name.lower()}_candles.csv',
+            mime='text/csv',key=key_prefix+'_'+name+'_csv')
 
 
 def viewer_page():
     st.title('2 · Historical candle viewer')
-    st.write('Choose any trading date. Examine the daily and weekly candles before that date, without the event day.')
+    st.write('Choose any trading date. Examine preceding daily and weekly candles together with the selected day and week.')
     with st.form('viewer_inputs'):
         symbol=st.text_input('Yahoo Finance stock ticker',value='NVDA',key='viewer_symbol').strip().upper()
         event=st.date_input('Date to investigate',value=date.today()-timedelta(days=1),min_value=date(1900,1,1),max_value=date.today(),key='viewer_date')
         c1,c2=st.columns(2)
         days=c1.number_input('Previous trading days',min_value=1,max_value=60,value=3,step=1)
         weeks=c2.number_input('Previous weeks',min_value=1,max_value=52,value=3,step=1)
-        mode=st.radio('Weekly candle definition',['Completed calendar weeks','Rolling 5-session blocks'],help='Completed calendar weeks end Friday and exclude the event week. Rolling blocks contain five trading sessions each and end just before the event date.')
+        mode=st.radio('Weekly candle definition',['Completed calendar weeks','Rolling 5-session blocks'],help='Previous calendar weeks end Friday; the selected week is appended separately. Previous rolling blocks contain five trading sessions each; the selected block starts on the event day.')
         adjusted=st.checkbox('Adjust prices for dividends as well as splits',value=False,key='viewer_adjusted')
         submit=st.form_submit_button('Show candles',type='primary')
     if submit:
@@ -128,17 +191,8 @@ def viewer_page():
     row=p.loc[pd.Timestamp(event)]; prev=p.loc[p.index<pd.Timestamp(event)]
     move=100*(row.Close/prev.Close.iloc[-1]-1) if len(prev) else None
     c=st.columns(3); c[0].metric('Close-to-close move',f'{move:+.2f}%' if move is not None else 'N/A'); c[1].metric('Open-to-close move',f'{100*(row.Close/row.Open-1):+.2f}%'); c[2].metric('Event close',f'{row.Close:,.4f}')
-    st.caption(f'Dividend-adjusted: {adjusted}. Event-day data are shown above only, not in preceding charts.')
-    for name,frame,count in [('Daily',daily,days),('Weekly',weekly,weeks)]:
-        st.subheader(f'{name} candles — preceding {count}')
-        if name=='Weekly': st.caption(mode)
-        if len(frame)<count: st.warning(f'Only {len(frame)} of {count} requested candles available.')
-        chart(frame,f'{symbol} — {name.lower()} candles before {event}')
-        if len(frame):
-            table=describe(frame)
-            st.write('Candle sequence: '+' → '.join(table.Shape))
-            display_table(table)
-            st.download_button(f'Download {name.lower()} candles (CSV)',table.to_csv(index=False,date_format='%Y-%m-%d'),file_name=f'{symbol}_{event}_{name.lower()}_candles.csv',mime='text/csv',key=f'{name}_csv')
+    st.caption(f'Dividend-adjusted: {adjusted}. Selected-day and selected-week candles are identified separately from the preceding candles.')
+    show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix='viewer')
     st.caption('Candle shape labels are simple OHLC geometry rules; a hammer-like or shooting-star-like shape does not establish a reversal pattern without trend context.')
     intraday_section(symbol,event,adjusted,prev.index[-1].date() if len(prev) else None,key_prefix='viewer')
 
@@ -272,17 +326,5 @@ def show_selected_candles(symbol,event,adjusted):
     if len(prior):
         c1.metric('Selected day: close-to-close',f'{100*(row.Close/prior.Close.iloc[-1]-1):+.2f}%')
     c2.metric('Selected day: open-to-close',f'{100*(row.Close/row.Open-1):+.2f}%')
-    st.subheader('Daily candles')
-    chart(daily,f'{symbol} — {days} daily candles before {event}')
-    if not daily.empty:
-        display_table(describe(daily))
-    st.subheader('Weekly candles')
-    chart(weekly,f'{symbol} — {weeks} weekly candles before {event}')
-    if not weekly.empty:
-        display_table(describe(weekly))
-    st.subheader('Selected day — daily candle')
-    event_frame=p.loc[[pd.Timestamp(event)]].copy()
-    event_frame['Start']=event_frame.index
-    event_frame['End']=event_frame.index
-    chart(event_frame,f'{symbol} — event day {event}')
+    show_daily_weekly(p,event,daily,weekly,days,weeks,mode,symbol,adjusted,key_prefix='scan')
     intraday_section(symbol,event,adjusted,prior.index[-1].date() if len(prior) else None,key_prefix='scan')
