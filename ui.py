@@ -149,7 +149,7 @@ def scan_page(combined=False):
     display_table(labeled_result)
     st.download_button('Download movement dates (CSV)',labeled_result.to_csv(index=False,date_format='%Y-%m-%d'),file_name=f'{symbol}_movement_dates.csv',mime='text/csv')
     if not result.empty and combined:
-        choice=st.selectbox('Choose a matching date to investigate',result.Date.tolist(),format_func=lambda d:f'{d:%Y-%m-%d}  |  {result.loc[result.Date==d,"Change (%)"].iloc[0]:+.2f}%')
+        choice=st.selectbox('Choose a matching date to investigate',result.Date.tolist(),format_func=lambda d:f'{d:%Y-%m-%d} ({d:%A})  |  {result.loc[result.Date==d,"Change (%)"].iloc[0]:+.2f}%')
         selected=(symbol,choice.date(),adjusted)
         if st.button('Show candles below',type='primary',key='scan_show_candles'):
             st.session_state['scan_candle_selection']=selected
